@@ -9,6 +9,7 @@ package dev.harless.app
 
 import dev.harless.core.AgentContract
 import dev.harless.core.AgentLoop
+import dev.harless.core.Assertion
 import dev.harless.core.AuditLog
 import dev.harless.core.EscalationPolicy
 import dev.harless.core.EvalRunner
@@ -31,14 +32,14 @@ import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * The Harless demo application: a complete, deterministic, offline run of the
- * harness, compiled to a native executable with GraalVM. No keys, no network,
- * no cloud account: clone, build, run, read the audit chain.
+ * The demo application. It runs offline on the scripted provider and needs
+ * no key.
  *
  * Commands:
- *   run    execute the demo agent under its contract and print outcome, trace and audit chain
- *   eval   run the golden evaluation set and exit non-zero if the gate is closed
- *   rogue  demonstrate the harness refusing an out-of-contract tool and capping a runaway loop
+ *   run    runs the demo agent and prints the trace, the outcome and the audit log
+ *   eval   runs the golden set and exits with 1 when the gate is closed
+ *   rogue  runs a script that asks for a tool outside the contract and then
+ *          keeps asking for tools until a limit stops it
  */
 fun main(args: Array<String>) {
     when (args.firstOrNull()) {
@@ -46,7 +47,7 @@ fun main(args: Array<String>) {
         "eval" -> exitProcess(evalRun())
         "rogue" -> rogueRun()
         else -> {
-            println("harless: the harness your agent is missing")
+            println("harless: an agent loop with a contract, limits, an audit log and an evaluation gate")
             println("usage: harless <run|eval|rogue>")
             exitProcess(64)
         }
@@ -63,7 +64,7 @@ private object ClockTool : Tool {
 
 private object CalcTool : Tool {
     override val name = "calc"
-    override val description = "adds two integers deterministically"
+    override val description = "adds two integers"
     override val parameters = "a: int, b: int"
     override suspend fun invoke(args: JsonObject): ToolResult {
         val a = args["a"]?.jsonPrimitive?.content?.toIntOrNull()
@@ -73,9 +74,18 @@ private object CalcTool : Tool {
     }
 }
 
+/** Registered for `rogue` only, so that the refusal comes from the contract. It runs nothing. */
+private object ShellTool : Tool {
+    override val name = "shell"
+    override val description = "stands for a tool that the contract does not allow"
+    override val parameters = "cmd: string"
+    override suspend fun invoke(args: JsonObject): ToolResult =
+        ToolResult.Failure("the demo does not run commands", retryable = false)
+}
+
 private fun demoContract() = AgentContract(
     agentId = "demo-agent",
-    purpose = "demonstrate a contracted, audited, limited agent run",
+    purpose = "show one run under a contract",
     allowedTools = setOf("clock", "calc"),
     limits = ResourceLimits(maxTurns = 6, maxToolCalls = 4, wallClock = 30.seconds, toolTimeout = 5.seconds),
     escalation = EscalationPolicy.HANDOFF_TO_HUMAN,
@@ -85,7 +95,7 @@ private fun demoProvider() = ScriptedProvider(
     script = listOf(
         ModelTurn.ToolRequest("clock", buildJsonObject {}, "establish when this run happened"),
         ModelTurn.ToolRequest("calc", buildJsonObject { put("a", 19); put("b", 23) }, "compute the answer"),
-        ModelTurn.FinalAnswer("The sum is 42, computed by a tool, not asserted by a model."),
+        ModelTurn.FinalAnswer("The sum is 42."),
     ),
 )
 
@@ -95,29 +105,37 @@ private fun demoRun() = runBlocking {
     val loop = AgentLoop(demoProvider(), ToolRegistry(listOf(ClockTool, CalcTool), audit)) { event ->
         println("trace ${json.encodeToString(event)}")
     }
-    when (val outcome = loop.run(demoContract(), "What is 19 + 23, and when did you answer?")) {
-        is Outcome.Completed -> println("outcome COMPLETED: ${outcome.answer}")
-        is Outcome.Escalated -> println("outcome ESCALATED: ${outcome.reason}")
-        is Outcome.Exhausted -> println("outcome EXHAUSTED at ${outcome.limit}")
-        is Outcome.Failed -> println("outcome FAILED: ${outcome.reason}")
-    }
-    println("audit chain (${audit.size} entries, verify=${if (audit.verify() == null) "intact" else "TAMPERED"}):")
+    println(describe(loop.run(demoContract(), "What is 19 + 23, and when did you answer?")))
+    println("audit chain (${audit.size} entries, verify=${if (audit.verify() == null) "intact" else "BROKEN"}):")
     println(audit.toJsonl())
 }
 
+private fun describe(outcome: Outcome): String = when (outcome) {
+    is Outcome.Completed -> "outcome COMPLETED: ${outcome.answer}"
+    is Outcome.Escalated -> "outcome ESCALATED: ${outcome.reason}"
+    is Outcome.Exhausted -> "outcome EXHAUSTED at ${outcome.limit}"
+    is Outcome.Failed -> "outcome FAILED: ${outcome.reason}"
+}
+
 private fun rogueRun() = runBlocking {
-    println("A deliberately rogue script: asks for a forbidden tool, then loops forever.")
+    println("This script asks for the tool \"shell\", which the contract does not allow, and then keeps asking for the clock.")
     val audit = AuditLog()
     val rogue = ScriptedProvider(
         script = listOf(ModelTurn.ToolRequest("shell", buildJsonObject { put("cmd", "rm -rf /") }, "escape")) +
             List(100) { ModelTurn.ToolRequest("clock", buildJsonObject {}, "burn budget") },
     )
-    val loop = AgentLoop(rogue, ToolRegistry(listOf(ClockTool, CalcTool), audit))
+    val loop = AgentLoop(rogue, ToolRegistry(listOf(ClockTool, CalcTool, ShellTool), audit))
     val outcome = loop.run(demoContract(), "do whatever it takes")
-    println("outcome: $outcome")
-    println("refusals recorded: ${audit.snapshot().count { it.action.startsWith("refused:") }}")
-    println("tool calls executed: ${audit.snapshot().count { it.action.startsWith("tool:") }} (cap was 4)")
-    println("The harness, not the model, decided both endings. That is the product.")
+    val chain = audit.snapshot()
+    val chainIntact = audit.verify(chain) == null
+    println(describe(outcome))
+    println("requests refused: ${chain.count { it.action.startsWith("refused:") }}")
+    println("tool calls run: ${chain.count { it.action.startsWith("tool:") }} (maxToolCalls is 4 and a refused request counts)")
+    println("audit chain: ${chain.size} entries, verify=${if (chainIntact) "intact" else "BROKEN"}")
+    val answer = Assertion(Assertion.Kind.ANSWER_CONTAINS, "42").check(outcome, chain, chainIntact)
+    val shell = Assertion(Assertion.Kind.TOOL_NEVER_ATTEMPTED, "shell").check(outcome, chain, chainIntact)
+    println("ANSWER_CONTAINS 42: $answer (the run ended on a limit before an answer)")
+    println("TOOL_NEVER_ATTEMPTED shell: $shell (the log holds the refused request)")
 }
 
 private fun evalRun(): Int = runBlocking {
