@@ -10,7 +10,9 @@
 package dev.harless.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -20,6 +22,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -277,6 +280,36 @@ class EvalVerdictTest {
         assertEquals("IllegalStateException: no provider configured", report.results[0].error)
         assertEquals(Verdict.PASS, report.results[1].verdict)
         assertEquals(1, report.exitCode)
+    }
+
+    @Test
+    fun `a cancelled evaluation stops and starts no further run`() = runTest {
+        val slowEcho = object : Tool {
+            override val name = "echo"
+            override val description = "answers after 5 seconds"
+            override val parameters = "none"
+            override suspend fun invoke(args: JsonObject): ToolResult {
+                delay(5.seconds)
+                return ToolResult.Success(buildJsonObject {})
+            }
+        }
+        val goldenJson = golden(
+            "first" to listOf(assertion(Assertion.Kind.ANSWER_CONTAINS, "done")),
+            "second" to listOf(assertion(Assertion.Kind.ANSWER_CONTAINS, "done")),
+        )
+        var factories = 0
+        val runner = EvalRunner(
+            goldenJson = goldenJson,
+            runFactory = {
+                factories++
+                val audit = AuditLog()
+                val provider = ScriptedProvider(script = listOf(echoRequest(), ModelTurn.FinalAnswer("done")))
+                AgentLoop(provider, ToolRegistry(listOf(slowEcho), audit)) to audit
+            },
+            contract = contract(),
+        )
+        assertNull(withTimeoutOrNull(1.seconds) { runner.run() })
+        assertEquals(1, factories)
     }
 
     @Test

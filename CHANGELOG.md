@@ -75,6 +75,7 @@
 - A test for the JSON form of a task result.
 - Runner tests for a log damaged during the run, for a factory that throws or returns the wrong log and for
   a provider that throws a timeout or a cancellation.
+- A runner test for a cancelled evaluation: it stops and starts no further run.
 - Tests for a tool that blocks its thread past the time limit of the run and for a tool with its own
   timeout.
 
