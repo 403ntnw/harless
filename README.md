@@ -82,14 +82,12 @@ The demo runs offline and needs no key. `ScriptedProvider` returns a fixed list 
   holds the last hash. An empty log verifies.
 - The evaluation runner verifies the chain in the process that wrote it. That finds a damaged log. It does
   not protect against code in that process.
-- An audit entry holds the tool name and "ok", a failure reason or a refusal reason. It does not hold the
-  arguments or the output. It is written after the tool returns, so a process that dies inside a tool call
-  leaves no entry for that call. A tool that throws anything other than `IllegalArgumentException` ends the
-  run with that exception and leaves no entry either.
-- `TOOL_USED` passes on a call that failed, timed out or was refused for its arguments.
-- The time limit for a run relies on coroutine cancellation. A tool that blocks a thread is not interrupted.
-  When the limit expires inside a tool call, the registry reports a tool timeout and the loop goes on until
-  another limit stops it.
+- An audit entry holds the tool name and "ok", "cancelled", a failure reason or a refusal reason. It does
+  not hold the arguments or the output. It is written when the call ends, so a process that dies inside a
+  tool call leaves no entry for that call.
+- `TOOL_USED` passes on a call that failed, timed out, was cancelled or was refused for its arguments.
+- The time limit for a run relies on coroutine cancellation. A tool that blocks a thread is not interrupted
+  and the run ends when that call returns.
 - Nothing stops code outside the loop from calling a tool object directly. The contract binds the loop and
   the registry.
 - The trace event `start` contains the task text. Whoever stores traces stores the task.

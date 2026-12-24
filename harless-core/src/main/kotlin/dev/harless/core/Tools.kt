@@ -9,7 +9,10 @@
  */
 package dev.harless.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 
@@ -47,12 +50,16 @@ interface Tool {
  * A request for an unknown tool or a tool outside the contract returns
  * [ToolResult.Refused] and is logged with the action "refused:<name>". A tool
  * inside the contract runs under the timeout of the contract and is logged
- * with the action "tool:<name>" after it returns. The detail of that entry
- * is "ok", "failure: <reason>" or "refused: <reason>".
+ * with the action "tool:<name>" when the call ends. The detail of that entry
+ * is "ok", "failure: <reason>", "refused: <reason>" or "cancelled".
  *
- * The entry does not hold the arguments or the output of the call. A tool
- * that throws anything other than IllegalArgumentException ends the run with
- * that exception and leaves no entry.
+ * A tool that throws is a failed call. Its exception does not leave the
+ * registry, with one exception: when the run is cancelled during the call,
+ * for example by its own time limit, the call is logged as "cancelled" and
+ * the cancellation goes on to the loop.
+ *
+ * The entry does not hold the arguments or the output of the call. A process
+ * that dies during a call leaves no entry for it.
  */
 class ToolRegistry(tools: List<Tool>, private val audit: AuditLog) {
 
@@ -74,9 +81,19 @@ class ToolRegistry(tools: List<Tool>, private val audit: AuditLog) {
         val result = try {
             withTimeout(contract.limits.toolTimeout) { tool.invoke(args) }
         } catch (e: TimeoutCancellationException) {
+            // Raised by the timeout of this call or by a time limit around the run. Only the first is a tool failure.
+            if (!currentCoroutineContext().isActive) {
+                audit.append(actor = contract.agentId, action = "tool:$toolName", detail = "cancelled")
+                throw e
+            }
             ToolResult.Failure("timed out after ${contract.limits.toolTimeout}", retryable = true)
+        } catch (e: CancellationException) {
+            audit.append(actor = contract.agentId, action = "tool:$toolName", detail = "cancelled")
+            throw e
         } catch (e: IllegalArgumentException) {
             ToolResult.Refused("invalid arguments: ${e.message}")
+        } catch (e: Exception) {
+            ToolResult.Failure("threw ${e.javaClass.simpleName}: ${e.message}", retryable = false)
         }
         audit.append(
             actor = contract.agentId,

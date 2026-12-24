@@ -9,6 +9,7 @@
  */
 package dev.harless.core
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -21,6 +22,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import java.time.Instant
 
@@ -93,6 +95,71 @@ class HarnessInvariantsTest {
         assertIs<Outcome.Exhausted>(outcome)
         assertEquals("maxToolCalls", outcome.limit)
         assertEquals(2, audit.snapshot().count { it.action == "tool:echo" })
+    }
+
+    @Test
+    fun `the run stops when its time limit expires inside a tool call`() = runTest {
+        var invocations = 0
+        val slowTool = object : Tool {
+            override val name = "slow"
+            override val description = "takes 1.9 seconds"
+            override val parameters = "none"
+            override suspend fun invoke(args: JsonObject): ToolResult {
+                invocations++
+                delay(1900.milliseconds)
+                return ToolResult.Success(buildJsonObject {})
+            }
+        }
+        val audit = AuditLog()
+        val provider = ScriptedProvider(script = List(8) { ModelTurn.ToolRequest("slow", buildJsonObject {}, "spend time") })
+        val loop = AgentLoop(provider, ToolRegistry(listOf(slowTool), audit))
+        val c = AgentContract("slow-agent", "run out of time", setOf("slow"), ResourceLimits(8, 8, 3.seconds, 2.seconds))
+        val outcome = loop.run(c, "take your time")
+        assertIs<Outcome.Exhausted>(outcome)
+        assertEquals("wallClock", outcome.limit)
+        assertEquals(2, invocations, "no tool call starts after the time limit")
+        assertEquals(listOf("ok", "cancelled"), audit.snapshot().map { it.detail })
+    }
+
+    @Test
+    fun `a tool call that exceeds its own timeout is a failure and the run goes on`() = runTest {
+        val slowTool = object : Tool {
+            override val name = "slow"
+            override val description = "takes 5 seconds"
+            override val parameters = "none"
+            override suspend fun invoke(args: JsonObject): ToolResult {
+                delay(5.seconds)
+                return ToolResult.Success(buildJsonObject {})
+            }
+        }
+        val audit = AuditLog()
+        val provider = ScriptedProvider(
+            script = listOf(ModelTurn.ToolRequest("slow", buildJsonObject {}, "too slow"), ModelTurn.FinalAnswer("done")),
+        )
+        val loop = AgentLoop(provider, ToolRegistry(listOf(slowTool), audit))
+        val c = AgentContract("slow-agent", "time out one call", setOf("slow"), ResourceLimits(5, 5, 30.seconds, 1.seconds))
+        assertIs<Outcome.Completed>(loop.run(c, "try the slow tool"))
+        assertEquals("failure: timed out after 1s", audit.snapshot().single().detail)
+    }
+
+    @Test
+    fun `a tool that throws is logged as a failed call and the run goes on`() = runTest {
+        val brokenTool = object : Tool {
+            override val name = "broken"
+            override val description = "throws"
+            override val parameters = "none"
+            override suspend fun invoke(args: JsonObject): ToolResult = error("disk full")
+        }
+        val audit = AuditLog()
+        val provider = ScriptedProvider(
+            script = listOf(ModelTurn.ToolRequest("broken", buildJsonObject {}, "try"), ModelTurn.FinalAnswer("done")),
+        )
+        val loop = AgentLoop(provider, ToolRegistry(listOf(brokenTool), audit))
+        val c = AgentContract("agent", "call a broken tool", setOf("broken"), limits())
+        assertIs<Outcome.Completed>(loop.run(c, "try the broken tool"))
+        val entry = audit.snapshot().single()
+        assertEquals("tool:broken", entry.action)
+        assertEquals("failure: threw IllegalStateException: disk full", entry.detail)
     }
 
     @Test

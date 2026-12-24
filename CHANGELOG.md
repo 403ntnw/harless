@@ -33,6 +33,11 @@
 
 ### Fixed
 
+- When the time limit of a run expired inside a tool call, the registry reported a tool timeout and the loop
+  went on calling tools until another limit stopped it. The call is now logged as `cancelled`, the run ends
+  with `Exhausted("wallClock")` and the loop checks the limit before every turn.
+- A tool that threw anything other than `IllegalArgumentException` ended the run with that exception and
+  left no audit entry. It is now a failed call with an entry.
 - `AuditLog.size` is read under the same lock as `append`.
 
 ### Added
@@ -40,6 +45,7 @@
 - `EvalVerdictTest` for the verdict rules.
 - Tests for field boundaries in the hash, for reordered, inserted and removed entries, and two that record
   what the chain does not detect: a removed tail and an entry added at the end.
+- Tests for the time limit inside a tool call, for a tool timeout and for a tool that throws.
 
 ## 0.1.0
 

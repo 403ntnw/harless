@@ -10,6 +10,8 @@
 package dev.harless.core
 
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -49,8 +51,10 @@ data class TraceEvent(
  * A tool request counts against maxToolCalls before the registry decides on
  * it, so a refused request uses budget too.
  *
- * The time limit for the run relies on coroutine cancellation. A tool that
- * blocks a thread without a suspension point is not interrupted by it.
+ * The time limit for the run relies on coroutine cancellation. It ends a
+ * tool call at its next suspension point and it is checked before every
+ * turn. A tool that blocks a thread is not interrupted. The run then ends
+ * when that call returns.
  */
 class AgentLoop(
     private val provider: ModelProvider,
@@ -73,6 +77,7 @@ class AgentLoop(
         return try {
             withTimeout(contract.limits.wallClock) {
                 repeat(contract.limits.maxTurns) {
+                    currentCoroutineContext().ensureActive()
                     when (val turn = provider.turn(transcript, registry.describeFor(contract))) {
                         is ModelTurn.FinalAnswer -> {
                             emit("final", turn.answer)
