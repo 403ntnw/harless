@@ -15,21 +15,21 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-/** The terminal state of a run. Every variant carries enough context to act on without re-running. */
+/** How a run ended. */
 sealed interface Outcome {
     data class Completed(val answer: String) : Outcome
 
-    /** The agent, or the harness on its behalf, handed the task to a human with full context. */
+    /** The provider asked for a human. [transcript] holds every message of the run. */
     data class Escalated(val reason: String, val transcript: List<Message>) : Outcome
 
-    /** A resource limit stopped the run. [limit] names which one; that name is the whole point. */
+    /** A resource limit stopped the run. [limit] is "maxTurns", "maxToolCalls" or "wallClock". */
     data class Exhausted(val limit: String, val transcript: List<Message>) : Outcome
 
-    /** The run failed closed under [EscalationPolicy.FAIL_CLOSED]. */
+    /** Under [EscalationPolicy.FAIL_CLOSED]: the provider escalated or a limit was hit. */
     data class Failed(val reason: String) : Outcome
 }
 
-/** One structured trace event. Serialized as JSONL so any log pipeline can ingest it unchanged. */
+/** One trace event. [seq] counts from 0 inside a run. */
 @Serializable
 data class TraceEvent(
     val runId: String,
@@ -39,14 +39,18 @@ data class TraceEvent(
 )
 
 /**
- * The agent loop. Small on purpose: every safety property of the harness is
- * enforced in under a hundred lines you can audit in one sitting.
+ * Runs one task under one contract.
  *
- * The loop owns the limits, the tool boundary and the trace. The provider
- * proposes; the harness disposes. When anything runs out, the escalation
- * policy from the contract decides the ending, and the ending always carries
- * the transcript, because an escalation without context is just a louder
- * failure.
+ * The loop asks the provider for a turn, sends tool requests through the
+ * registry and stops when the provider answers or escalates, or when a limit
+ * of the contract is reached. The limits are counted here. The provider does
+ * not see them.
+ *
+ * A tool request counts against maxToolCalls before the registry decides on
+ * it, so a refused request uses budget too.
+ *
+ * The time limit for the run relies on coroutine cancellation. A tool that
+ * blocks a thread without a suspension point is not interrupted by it.
  */
 class AgentLoop(
     private val provider: ModelProvider,

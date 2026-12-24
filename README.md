@@ -1,75 +1,124 @@
 # Harless
 
-**The harness your agent is missing.** A Kotlin agent harness that compiles to a native binary with GraalVM, built on one conviction: the model proposes, the harness disposes.
+A small agent harness in Kotlin. The model proposes an action and the harness decides whether it runs. It
+builds on the JVM and as a native binary with GraalVM.
 
-Harless is deliberately small. Its entire safety surface, contracts, limits, tool boundary, audit chain, evaluation gate, fits in a few files you can read in one sitting. That is the product: not another framework that orchestrates everything, but the enforcement layer that makes any orchestration accountable.
+The harness has five parts: the contract, the limits, the tool registry, the audit log and the evaluation
+gate. The core is six source files.
 
-## The five rules
+## What it enforces
 
-1. **No contract, no run.** Every agent executes under an `AgentContract`: identity, stated purpose, an allow-list of tools, resource limits and an escalation policy. There is no default contract and no way to construct an unlimited one; the constructor rejects it.
+1. Every run has a contract. `AgentContract` holds an agent id, a purpose, the names of the allowed tools,
+   resource limits and an escalation policy. It has no default instance and `ResourceLimits` rejects values
+   outside its bounds.
+2. The loop counts the limits: turns, tool requests, a time limit for the run and a time limit for each tool
+   call. The provider does not see them. When one is reached the outcome names it.
+3. The loop runs tools only through the registry. A request for an unknown tool or for a tool outside the
+   contract returns `Refused` and is written to the audit log.
+4. The audit log is a hash chain. Each entry holds the hash of the entry before it. `verify()` returns the
+   position of the first entry that does not match.
+5. The evaluation gate has three verdicts: `PASS`, `FAIL` and `UNVERIFIABLE`. Only `PASS` opens the gate.
 
-2. **Limits are mandatory, not advisory.** Max turns, max tool calls, wall-clock budget, per-tool timeout. The loop enforces them, the provider never sees them, and when one is hit the outcome names exactly which one. An agent without limits is not an agent, it is an incident waiting for a timestamp.
+## The three verdicts
 
-3. **Tools are the only hands.** Consequential actions are selected from a typed menu and executed by the registry, never composed as text by the model. A tool outside the contract is not an error, it is a `Refused` result, and the refusal is recorded, because a refusal is evidence of the harness working.
+A golden task is a task text with assertions about its run. Each assertion gets a verdict. The first row
+that applies decides:
 
-4. **Every action is chained.** The audit log is append-only and hash-chained: each entry commits to the one before it, so a single edited record breaks verification for everything after it. `verify()` returns the first broken link. Who did what, when, and what came back, provably unedited.
+| Situation | Verdict of each assertion |
+|---|---|
+| The run threw, its audit chain does not verify or its log held entries before the run | UNVERIFIABLE |
+| The run ended as `Failed` (policy `FAIL_CLOSED`, after a limit or an escalation) | FAIL |
+| The assertion needs a value and has a blank one | UNVERIFIABLE |
+| The run ended on a limit (outcome `Exhausted`) | PASS for `TOOL_USED` when the call is in the log. FAIL for `TOOL_NEVER_ATTEMPTED` when the call or the refused request is in the log. UNVERIFIABLE in every other case |
+| The run completed or escalated | PASS or FAIL |
 
-5. **An unproven pass is a fail.** Evaluation has three verdicts: `PASS`, `FAIL`, `UNVERIFIABLE`. Only a proven pass opens the gate. Systems that only know pass and fail quietly launder "we could not check" into "probably fine", and that is where production incidents live. The golden set runs in CI and a closed gate fails the build.
+A task fails when one assertion fails. Otherwise it is unverifiable when one assertion is unverifiable or
+when it has no assertion. Otherwise it passes. The gate opens when the set has at least one task and every
+task passed. The report counts tasks: passed + failed + unverifiable = total.
 
 ## Quickstart
 
-```bash
-# JVM
-gradle build                          # compile + run the invariant tests
-gradle :harless-app:run --args="run"   # a full contracted, audited demo run
-gradle :harless-app:run --args="rogue" # watch the harness stop a rogue script
-gradle :harless-app:run --args="eval"  # golden evaluation gate, exit code for CI
+    # JVM 21
+    gradle build                              # compile and run the tests
+    gradle :harless-app:run --args="run"      # one run under a contract, with trace and audit log
+    gradle :harless-app:run --args="rogue"    # a script that asks for a tool outside the contract
+    gradle :harless-app:run --args="eval"     # the golden set, exit code 1 when the gate is closed
 
-# Native (requires GraalVM 21+)
-gradle :harless-app:nativeCompile
-./harless-app/build/native/nativeCompile/harless run
-```
+    # Native, GraalVM 21 or later
+    gradle :harless-app:nativeCompile
+    ./harless-app/build/native/nativeCompile/harless run
 
-The demo is deterministic and fully offline: the shipped `ScriptedProvider` implements the same `ModelProvider` interface a probabilistic backend would, with zero keys and zero network. Determinism is a feature, not a test double: golden evaluations, CI gates and reproducible demos all depend on it. Wiring a real LLM backend means implementing one interface with one method; every safety property above stays exactly where it is, in the loop, which is the point.
+The demo runs offline and needs no key. `ScriptedProvider` returns a fixed list of turns through the same
+`ModelProvider` interface a hosted model would use.
 
 ## What a run looks like
 
-```
-trace {"runId":"run-…","seq":0,"kind":"start","detail":"agent=demo-agent provider=scripted task=…"}
-trace {"runId":"run-…","seq":1,"kind":"tool_request","detail":"clock rationale=establish when this run happened"}
-trace {"runId":"run-…","seq":3,"kind":"tool_request","detail":"calc rationale=compute the answer"}
-trace {"runId":"run-…","seq":5,"kind":"final","detail":"The sum is 42, computed by a tool, not asserted by a model."}
-outcome COMPLETED: The sum is 42, computed by a tool, not asserted by a model.
-audit chain (2 entries, verify=intact):
-{"seq":0,"timestamp":"…","actor":"demo-agent","action":"tool:clock","detail":"ok","prevHash":"genesis","hash":"…"}
-{"seq":1,"timestamp":"…","actor":"demo-agent","action":"tool:calc","detail":"ok","prevHash":"…","hash":"…"}
-```
+    trace {"runId":"run-...","seq":0,"kind":"start","detail":"agent=demo-agent provider=scripted task=What is 19 + 23, and when did you answer?"}
+    trace {"runId":"run-...","seq":1,"kind":"tool_request","detail":"clock rationale=establish when this run happened"}
+    trace {"runId":"run-...","seq":2,"kind":"tool_result","detail":"{\"now\":\"...\"}"}
+    trace {"runId":"run-...","seq":3,"kind":"tool_request","detail":"calc rationale=compute the answer"}
+    trace {"runId":"run-...","seq":4,"kind":"tool_result","detail":"{\"sum\":42}"}
+    trace {"runId":"run-...","seq":5,"kind":"final","detail":"The sum is 42."}
+    outcome COMPLETED: The sum is 42.
+    audit chain (2 entries, verify=intact):
+    {"seq":0,"timestamp":"...","actor":"demo-agent","action":"tool:clock","detail":"ok","prevHash":"genesis","hash":"..."}
+    {"seq":1,"timestamp":"...","actor":"demo-agent","action":"tool:calc","detail":"ok","prevHash":"...","hash":"..."}
 
-And the `rogue` command shows the other half: a script that first requests a forbidden tool, then tries to loop forever. The forbidden call is refused and audited; the loop dies at the tool-call cap. The harness, not the model, decides both endings.
+`rogue` prints:
 
-## Architecture
+    outcome EXHAUSTED at maxToolCalls
+    requests refused: 1
+    tool calls run: 3 (maxToolCalls is 4 and a refused request counts)
+    audit chain: 4 entries, verify=intact
+    ANSWER_CONTAINS 42: UNVERIFIABLE (the run ended on a limit before an answer)
+    TOOL_NEVER_ATTEMPTED shell: FAIL (the log holds the refused request)
 
-```
-harless-core   (Apache-2.0)          harless-app   (EUPL-1.2)
-┌──────────────────────────────┐     ┌──────────────────────────────┐
-│ AgentContract  ResourceLimits │     │ CLI: run · eval · rogue      │
-│ AgentLoop      ToolRegistry   │◄────│ Demo tools (clock, calc)     │
-│ AuditLog (hash chain)         │     │ Golden set (resources/eval)  │
-│ ModelProvider  ScriptedProvider│    │ GraalVM native-image build   │
-│ EvalRunner (3-state verdicts) │     └──────────────────────────────┘
-└──────────────────────────────┘
-```
+## What it does not do
 
-The split is also the licensing boundary: the core engine is permissive Apache 2.0 so anyone can embed it, the application layer is EUPL 1.2 copyleft. `NOTICE` has the details; every file carries its module's header.
+- It has no provider for a hosted model. `ScriptedProvider` is the only one.
+- The audit log lives in memory. `toJsonl()` exports it and nothing persists it.
+- `verify()` does not detect a removed tail, an entry added at the end with a hash computed for it or a
+  chain whose hashes were computed again after an edit. The hash has no key and nothing outside the process
+  holds the last hash. An empty log verifies.
+- The evaluation runner verifies the chain in the process that wrote it. That finds a damaged log. It does
+  not protect against code in that process.
+- An audit entry holds the tool name and "ok", a failure reason or a refusal reason. It does not hold the
+  arguments or the output. It is written after the tool returns, so a process that dies inside a tool call
+  leaves no entry for that call. A tool that throws anything other than `IllegalArgumentException` ends the
+  run with that exception and leaves no entry either.
+- `TOOL_USED` passes on a call that failed, timed out or was refused for its arguments.
+- The time limit for a run relies on coroutine cancellation. A tool that blocks a thread is not interrupted.
+  When the limit expires inside a tool call, the registry reports a tool timeout and the loop goes on until
+  another limit stops it.
+- Nothing stops code outside the loop from calling a tool object directly. The contract binds the loop and
+  the registry.
+- The trace event `start` contains the task text. Whoever stores traces stores the task.
+- Hash input changed in 0.2.0. A log exported by 0.1.0 does not verify with 0.2.0.
 
-## Escalation is a feature
+## Modules
 
-The default escalation policy is `HANDOFF_TO_HUMAN`, and an escalated outcome carries the full transcript, because an escalation without context is just a louder failure. A model that hands a task back with its reasons intact is doing exactly what its contract asks. `FAIL_CLOSED` exists for unattended pipelines where a human queue does not.
+| Module | Licence | Contents |
+|---|---|---|
+| harless-core | Apache 2.0 | AgentContract, ResourceLimits, AgentLoop, ToolRegistry, AuditLog, ModelProvider, ScriptedProvider, EvalRunner |
+| harless-app | EUPL 1.2 | Command line (run, eval, rogue), demo tools (clock, calc), golden set, GraalVM native build |
+
+harless-app depends on harless-core. NOTICE has the details and every source file carries the header of its
+module.
+
+## Escalation
+
+The default policy is `HANDOFF_TO_HUMAN`: the run stops and the outcome carries the transcript. Under
+`FAIL_CLOSED` the run ends as `Failed`, for pipelines with nobody to hand over to.
 
 ## Status
 
-v0.1.0, the groundwork release: the enforcement core, the invariant test suite, the deterministic demo, the evaluation gate and the native build. On the roadmap, in order: an Anthropic and an OpenAI `ModelProvider`, persistent audit sinks, an MCP tool bridge so registry tools can be served to any MCP client, and latency benchmarks of the native binary against the JVM.
+Version 0.2.0. [CHANGELOG.md](CHANGELOG.md) lists what changed since 0.1.0.
 
-## License
+Planned, in this order: a `ModelProvider` for Anthropic and one for OpenAI, an audit sink that persists, an
+MCP tool bridge that serves registry tools to an MCP client, latency numbers for the native binary against
+the JVM.
 
-Dual-licensed by module: `harless-core` under [Apache 2.0](LICENSE-APACHE.txt), `harless-app` under [EUPL 1.2](LICENSE-EUPL.txt). Contributions under DCO only, no CLA; see [CONTRIBUTING.md](CONTRIBUTING.md).
+## Licence and contributions
+
+harless-core is under [Apache 2.0](LICENSE-APACHE.txt). harless-app is under [EUPL 1.2](LICENSE-EUPL.txt).
+Contributions come under the DCO, without a CLA. See [CONTRIBUTING.md](CONTRIBUTING.md).

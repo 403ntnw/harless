@@ -1,0 +1,47 @@
+# Changelog
+
+## 0.2.0
+
+### Changed
+
+- The evaluation gate returns all three verdicts. In 0.1.0 `UNVERIFIABLE` was declared and never returned.
+  - An audit chain that does not verify makes every assertion of the task `UNVERIFIABLE`.
+  - A run that ended on a limit is `UNVERIFIABLE`, except where the log already shows the tool call an
+    assertion looks for.
+  - A run that ended as `Failed` fails every assertion.
+- `Assertion.check` takes a third argument, `chainIntact`. Callers of 0.1.0 have to pass it.
+- `TaskResult` has a `verdict`. `passed` is derived from it and is no longer a constructor argument.
+- A task without assertions is `UNVERIFIABLE`. In 0.1.0 it passed.
+- An empty golden set closes the gate. In 0.1.0 it opened it.
+- `EvalReport` counts tasks in all four fields. In 0.1.0 `failed` and `unverifiable` counted assertions.
+- `TOOL_NEVER_ATTEMPTED` compares the whole tool name. In 0.1.0 it compared the end of the action string, so
+  a tool named `x:shell` matched `shell`.
+- An assertion that needs a value and has a blank one is `UNVERIFIABLE`. In 0.1.0 `ANSWER_CONTAINS` with an
+  empty value passed on every answer.
+- `EvalReport.exitCode` and `TaskResult.passed` are computed from the verdicts, so a report built by hand
+  with counts that disagree does not open the gate.
+- The evaluation runner reports a run that throws as `UNVERIFIABLE` with the error in `TaskResult.error` and
+  goes on with the next task. A log that held entries before the run makes the task `UNVERIFIABLE`.
+- The audit hash covers each field as its length in UTF-16 code units, a colon and the code units, two bytes
+  each with the high byte first. In 0.1.0 the fields were joined with `|`, so a `|` inside a field could
+  move a field boundary. A log exported by 0.1.0 does not verify with 0.2.0.
+- `AuditLog.verify` checks that the seq of each entry equals its position and returns the position of the
+  first entry that does not match. In 0.1.0 it returned the seq stored in that entry.
+- `rogue` prints the verdicts of two assertions for its run. The demo prints `verify=BROKEN` for a chain
+  that does not verify, in place of `TAMPERED`.
+- The comments and the README state what the code does and list what it does not do.
+
+### Fixed
+
+- `AuditLog.size` is read under the same lock as `append`.
+
+### Added
+
+- `EvalVerdictTest` for the verdict rules.
+- Tests for field boundaries in the hash, for reordered, inserted and removed entries, and two that record
+  what the chain does not detect: a removed tail and an entry added at the end.
+
+## 0.1.0
+
+First version: contract, limits, tool registry, audit log, evaluation gate, scripted provider, demo
+application and native build.

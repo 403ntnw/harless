@@ -1,18 +1,14 @@
 # Contributing to Harless
 
-Contributions are welcome under two rules, both non-negotiable.
+Two rules.
 
-**Licensing.** There is no Contributor License Agreement and there never will
-be one. Contributions are accepted under the Developer Certificate of Origin
-(https://developercertificate.org): sign your commits with `git commit -s`.
-Code contributed to `harless-core` is licensed under Apache 2.0; code
-contributed to `harless-app` is licensed under EUPL 1.2. By submitting a
-change you agree your contribution is bound to the license of the module it
-lands in, permanently. This keeps the project impossible to quietly
-re-license, by anyone, including the author.
+**Licensing.** There is no Contributor License Agreement. Contributions come under the Developer Certificate
+of Origin (https://developercertificate.org): sign your commits with `git commit -s`. Code in `harless-core`
+is under Apache 2.0 and code in `harless-app` is under EUPL 1.2. A contribution takes the licence of the
+module it lands in. Without a CLA nobody can relicense the contributions, the author included.
 
-**Invariants.** The tests in `HarnessInvariantsTest` are the project's
-constitution. A pull request that weakens an invariant (an agent running
-without limits, a refusal that stops being audited, an unverifiable verdict
-gating as a pass) will be closed regardless of what it improves elsewhere.
-Everything else is negotiable.
+**Tests.** `HarnessInvariantsTest` and `EvalVerdictTest` state the properties the harness keeps. A pull
+request that weakens one of them is closed. Examples: a run without limits, a refusal that is no longer
+logged, an unverifiable verdict that opens the gate.
+
+Run `gradle build` and `gradle :harless-app:run --args="eval"` before you open a pull request.

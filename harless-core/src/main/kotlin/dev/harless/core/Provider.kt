@@ -11,34 +11,28 @@ package dev.harless.core
 
 import kotlinx.serialization.json.JsonObject
 
-/** One message in the running transcript handed to the provider. */
+/** One message of the transcript. */
 data class Message(val role: Role, val content: String) {
     enum class Role { SYSTEM, USER, ASSISTANT, TOOL }
 }
 
-/**
- * What the model decided to do this turn. Escalation and refusal are
- * first-class decisions, not failure modes: a model that hands a task back
- * with its reasons intact is doing exactly what the contract asks of it.
- */
+/** What the provider returned for one turn. */
 sealed interface ModelTurn {
-    /** The model is done; [answer] is the final result of the run. */
+    /** The run is finished and [answer] is its result. */
     data class FinalAnswer(val answer: String) : ModelTurn
 
-    /** The model wants a tool executed. The harness decides whether it may. */
+    /** A request to run a tool. The registry checks it against the contract. */
     data class ToolRequest(val toolName: String, val args: JsonObject, val rationale: String) : ModelTurn
 
-    /** The model concluded it cannot or should not finish, and says why. */
+    /** The provider gives the task back. [reason] says why. */
     data class Escalate(val reason: String) : ModelTurn
 }
 
 /**
- * The seam that keeps the harness model-independent.
+ * The interface between the loop and a model.
  *
- * Everything above this interface is deterministic engineering: contracts,
- * limits, audit, evaluation. Everything below it is a vendor decision made in
- * configuration. Swapping providers must never change the safety properties
- * of a run, which is why the loop, not the provider, owns every limit.
+ * An implementation receives the transcript and the tools the contract
+ * allows, and returns one turn. It does not see the limits.
  */
 interface ModelProvider {
     val id: String
@@ -47,13 +41,12 @@ interface ModelProvider {
 }
 
 /**
- * A deterministic, scripted provider.
+ * A provider that returns the turns of [script] in order. It ignores the
+ * transcript and the tools.
  *
- * This is not a mock hidden in the test tree; it is a shipped provider,
- * because determinism is a feature: golden evaluations, CI gates and
- * reproducible demos all run on it, with zero keys and zero network. The
- * probabilistic providers plug into the same interface; the harness cannot
- * tell the difference, which is precisely the design goal.
+ * The demo, the golden set and the tests run on it, so they need no key and
+ * no network and give the same result every time. It is the only provider in
+ * this version. When the script is used up it escalates.
  */
 class ScriptedProvider(
     override val id: String = "scripted",
@@ -64,5 +57,5 @@ class ScriptedProvider(
 
     override suspend fun turn(transcript: List<Message>, tools: List<Tool>): ModelTurn =
         remaining.removeFirstOrNull()
-            ?: ModelTurn.Escalate("script exhausted before a final answer: the run was under-specified")
+            ?: ModelTurn.Escalate("script exhausted before a final answer")
 }

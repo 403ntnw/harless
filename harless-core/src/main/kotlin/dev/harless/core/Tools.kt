@@ -13,44 +13,46 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 
-/**
- * The result of one tool invocation. Failure and refusal are ordinary results,
- * not exceptions: the loop reasons about them instead of crashing on them.
- */
+/** The result of one tool call. Failure and refusal are values of this type. They are not thrown. */
 sealed interface ToolResult {
-    /** The tool did its work; [output] is a JSON value the model can read. */
+    /** The tool ran. [output] is returned to the provider as JSON. */
     data class Success(val output: JsonObject) : ToolResult
 
-    /** The tool could not do its work. [retryable] tells the loop whether trying again can help. */
+    /** The tool ran and failed, or timed out. [retryable] says whether a second call can help. */
     data class Failure(val reason: String, val retryable: Boolean) : ToolResult
 
-    /** The harness refused to run the tool at all (outside contract, bad arguments, limits hit). */
+    /** The call was refused: unknown tool, tool outside the contract or invalid arguments. */
     data class Refused(val reason: String) : ToolResult
 }
 
 /**
- * A typed side-effect boundary. Tools are the only way an agent touches the
- * world, which is exactly why they carry a schema and go through the registry:
- * consequential actions are selected from a typed menu, never composed as text.
+ * One action an agent can ask for. Tools run only through [ToolRegistry].
+ *
+ * [parameters] is free text for the provider. The registry does not validate
+ * arguments against it. A tool validates its own arguments.
  */
 interface Tool {
     val name: String
     val description: String
 
-    /** Human-readable parameter documentation surfaced to the model. */
+    /** Description of the parameters, shown to the provider. */
     val parameters: String
 
     suspend fun invoke(args: JsonObject): ToolResult
 }
 
 /**
- * The registry is the enforcement point between an agent and its tools.
+ * Runs tools on behalf of an agent and writes each request to the audit log.
  *
- * Every invocation is checked against the contract's allow-list, bounded by
- * the per-call timeout, and written to the audit log before the result is
- * returned to the loop. A tool that is not in the contract does not error,
- * it is [ToolResult.Refused]: the distinction matters, because a refusal is
- * evidence of the harness working, and it is recorded as such.
+ * A request for an unknown tool or a tool outside the contract returns
+ * [ToolResult.Refused] and is logged with the action "refused:<name>". A tool
+ * inside the contract runs under the timeout of the contract and is logged
+ * with the action "tool:<name>" after it returns. The detail of that entry
+ * is "ok", "failure: <reason>" or "refused: <reason>".
+ *
+ * The entry does not hold the arguments or the output of the call. A tool
+ * that throws anything other than IllegalArgumentException ends the run with
+ * that exception and leaves no entry.
  */
 class ToolRegistry(tools: List<Tool>, private val audit: AuditLog) {
 

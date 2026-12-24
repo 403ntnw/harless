@@ -12,20 +12,19 @@ package dev.harless.core
 import kotlin.time.Duration
 
 /**
- * Hard resource ceilings for one agent run.
+ * Resource limits for one agent run.
  *
- * The founding rule of this harness: an agent without limits is not an agent,
- * it is an incident waiting for a timestamp. Every limit here is mandatory and
- * validated at construction. There is no "unlimited" value on purpose.
+ * All four are required and checked in the constructor. No value stands for
+ * "unlimited".
  */
 data class ResourceLimits(
-    /** Maximum reasoning turns (model calls) before the run is stopped. */
+    /** Calls to the model provider before the run is stopped. */
     val maxTurns: Int,
-    /** Maximum tool invocations across the whole run. */
+    /** Tool requests in the whole run. A refused request counts. */
     val maxToolCalls: Int,
-    /** Wall-clock budget for the whole run. */
+    /** Time limit for the whole run. */
     val wallClock: Duration,
-    /** Per-tool-call timeout. */
+    /** Time limit for one tool call. */
     val toolTimeout: Duration,
 ) {
     init {
@@ -39,33 +38,29 @@ data class ResourceLimits(
 
 /** What the harness does when the agent cannot finish within its contract. */
 enum class EscalationPolicy {
-    /** Hand the full context to a human and stop. The default, and deliberately so. */
+    /** Stop and return the transcript for a human to continue. The default. */
     HANDOFF_TO_HUMAN,
 
-    /** Fail the run loudly. For fully unattended pipelines where a human queue does not exist. */
+    /** End the run as [Outcome.Failed]. For pipelines with nobody to hand over to. */
     FAIL_CLOSED,
 }
 
 /**
- * The contract an agent runs under. Nothing executes without one.
- *
- * A contract binds: an identity (who is acting), a purpose (why), an allow-list
- * of tools (what it may touch), resource limits (how much), and an escalation
- * policy (what happens when it cannot finish). The harness enforces all five;
- * the model is never trusted to self-limit.
+ * The contract of one agent. [AgentLoop.run] and [ToolRegistry.invoke] both
+ * take one. It has no default instance.
  */
 data class AgentContract(
-    /** Stable identifier of the agent. Recorded on every audit entry. */
+    /** Identifier of the agent. Written to every audit entry as the actor. */
     val agentId: String,
-    /** One-sentence purpose. Recorded in traces so a reviewer knows why the run existed. */
+    /** What the agent is for, in one sentence. Sent to the provider as the system message. */
     val purpose: String,
-    /** Names of tools this agent may invoke. Anything else is refused, not forwarded. */
+    /** Names of the tools this agent may call. A request for any other tool is refused. */
     val allowedTools: Set<String>,
     val limits: ResourceLimits,
     val escalation: EscalationPolicy = EscalationPolicy.HANDOFF_TO_HUMAN,
 ) {
     init {
         require(agentId.isNotBlank()) { "agentId is mandatory" }
-        require(purpose.isNotBlank()) { "purpose is mandatory: an agent that cannot state why it runs does not run" }
+        require(purpose.isNotBlank()) { "purpose is mandatory" }
     }
 }
