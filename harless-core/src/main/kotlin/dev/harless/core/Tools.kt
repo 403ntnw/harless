@@ -10,10 +10,9 @@
 package dev.harless.core
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 
 /** The result of one tool call. Failure and refusal are values of this type. They are not thrown. */
@@ -29,7 +28,9 @@ sealed interface ToolResult {
 }
 
 /**
- * One action an agent can ask for. Tools run only through [ToolRegistry].
+ * One action an agent can ask for. The loop runs tools only through
+ * [ToolRegistry]. Code that holds a tool can call it directly and the
+ * contract does not cover that.
  *
  * [parameters] is free text for the provider. The registry does not validate
  * arguments against it. A tool validates its own arguments.
@@ -54,7 +55,9 @@ interface Tool {
  * is "ok", "failure: <reason>", "refused: <reason>" or "cancelled".
  *
  * A tool that throws an exception is a failed call and the exception stays
- * in the registry. Two cases leave it. When the run is cancelled during the
+ * in the registry. An IllegalArgumentException is taken as the tool's
+ * verdict on its arguments and returned as [ToolResult.Refused] with the
+ * reason "invalid arguments". Two cases leave the registry. When the run is cancelled during the
  * call, for example by its own time limit, the call is logged as "cancelled"
  * and the cancellation goes on to the loop. When a tool throws an [Error],
  * for example the NotImplementedError of TODO(), the call is logged as a
@@ -81,16 +84,11 @@ class ToolRegistry(tools: List<Tool>, internal val audit: AuditLog) {
             return refuse(contract, toolName, args, "tool not in contract allow-list")
         }
         val result = try {
-            withTimeout(contract.limits.toolTimeout) { tool.invoke(args) }
-        } catch (e: TimeoutCancellationException) {
-            // Raised by the timeout of this call or by a time limit around the run. Only the first is a tool failure.
-            if (!currentCoroutineContext().isActive) {
-                audit.append(actor = contract.agentId, action = "tool:$toolName", detail = "cancelled")
-                throw e
-            }
-            ToolResult.Failure("timed out after ${contract.limits.toolTimeout}", retryable = true)
+            withTimeoutOrNull(contract.limits.toolTimeout) { tool.invoke(args) }
+                ?: ToolResult.Failure("timed out after ${contract.limits.toolTimeout}", retryable = true)
         } catch (e: CancellationException) {
-            // Raised when the run is cancelled, or by the tool itself, for example when it waits on a cancelled job.
+            // Raised when the run is cancelled, for example by its time limit, or by the tool itself, for
+            // example by a timeout it set or by waiting on a cancelled job.
             if (!currentCoroutineContext().isActive) {
                 audit.append(actor = contract.agentId, action = "tool:$toolName", detail = "cancelled")
                 throw e

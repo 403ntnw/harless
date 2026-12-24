@@ -160,6 +160,53 @@ class HarnessInvariantsTest {
     }
 
     @Test
+    fun `a timeout that a tool set itself is logged as thrown by the tool`() = runTest {
+        val impatientTool = object : Tool {
+            override val name = "impatient"
+            override val description = "sets its own timeout of 100 ms"
+            override val parameters = "none"
+            override suspend fun invoke(args: JsonObject): ToolResult =
+                withTimeout(100.milliseconds) {
+                    delay(1.seconds)
+                    ToolResult.Success(buildJsonObject {})
+                }
+        }
+        val audit = AuditLog()
+        val provider = ScriptedProvider(
+            script = listOf(ModelTurn.ToolRequest("impatient", buildJsonObject {}, "try"), ModelTurn.FinalAnswer("done")),
+        )
+        val loop = AgentLoop(provider, ToolRegistry(listOf(impatientTool), audit))
+        val c = AgentContract("agent", "call a tool with its own timeout", setOf("impatient"), limits())
+        assertIs<Outcome.Completed>(loop.run(c, "try the impatient tool"))
+        assertTrue(audit.snapshot().single().detail.startsWith("failure: threw TimeoutCancellationException"))
+    }
+
+    @Test
+    fun `the time limit of the run holds when a tool blocks the thread`() = runTest {
+        var invocations = 0
+        val blockingTool = object : Tool {
+            override val name = "blocking"
+            override val description = "blocks its thread for 60 ms"
+            override val parameters = "none"
+            override suspend fun invoke(args: JsonObject): ToolResult {
+                invocations++
+                Thread.sleep(60)
+                return ToolResult.Success(buildJsonObject {})
+            }
+        }
+        val provider = ScriptedProvider(script = List(8) { ModelTurn.ToolRequest("blocking", buildJsonObject {}, "block") })
+        val loop = AgentLoop(provider, ToolRegistry(listOf(blockingTool), AuditLog()))
+        val c = AgentContract(
+            "agent", "block the thread", setOf("blocking"),
+            ResourceLimits(8, 8, 100.milliseconds, 100.milliseconds),
+        )
+        val outcome = loop.run(c, "block until the limit")
+        assertIs<Outcome.Exhausted>(outcome)
+        assertEquals("wallClock", outcome.limit)
+        assertTrue(invocations < 8, "the loop stopped before the script ended, after $invocations calls")
+    }
+
+    @Test
     fun `a tool that throws is logged as a failed call and the run goes on`() = runTest {
         val brokenTool = object : Tool {
             override val name = "broken"

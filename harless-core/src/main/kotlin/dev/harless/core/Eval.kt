@@ -68,8 +68,8 @@ data class Assertion(
      *
      * When the run ended on a resource limit ([Outcome.Exhausted]), the log is
      * complete only up to the cut. What the log shows still counts: a tool
-     * that was invoked was invoked. What did not happen before the cut is
-     * unknown, so those cases are UNVERIFIABLE.
+     * that was invoked was invoked. What had not happened by the cut might
+     * have happened later, so those cases are UNVERIFIABLE.
      *
      * A run that ended as [Outcome.Failed] fails every assertion. Under
      * [EscalationPolicy.FAIL_CLOSED] this is how a run ends when a limit is
@@ -153,10 +153,13 @@ data class EvalReport(
 ) {
     /**
      * 0 when [results] holds at least one task, every task in it passed and
-     * the counts agree with it. Otherwise 1.
+     * the four counts agree with it. Otherwise 1.
      */
     val exitCode: Int
-        get() = if (results.isNotEmpty() && results.all { it.passed } && total == results.size && passed == total) 0 else 1
+        get() {
+            val countsAgree = total == results.size && passed == total && failed == 0 && unverifiable == 0
+            return if (results.isNotEmpty() && results.all { it.passed } && countsAgree) 0 else 1
+        }
 
     fun render(): String = buildString {
         appendLine("harless eval: $passed/$total tasks passed, $failed failed, $unverifiable unverifiable")
@@ -188,8 +191,9 @@ internal fun judge(golden: GoldenTask, outcome: Outcome, chain: List<AuditEntry>
  * result to the assertions.
  *
  * A run that throws an exception makes its task UNVERIFIABLE and the other
- * tasks still run. A factory that returns a log other than the one its loop
- * writes to is reported the same way and its run is not started. [run]
+ * tasks still run. A factory that throws, or that returns a log other than
+ * the one its loop writes to, is reported the same way and its run is not
+ * started. [run]
  * itself throws when [goldenJson] cannot be read, when the evaluation is
  * cancelled and when a run throws an [Error]. No report exists in those
  * cases.
@@ -204,10 +208,10 @@ class EvalRunner(
     suspend fun run(): EvalReport {
         val tasks = json.decodeFromString<List<GoldenTask>>(goldenJson)
         val results = tasks.map { golden ->
-            val (loop, audit) = runFactory()
-            val emptyAtStart = audit.size == 0
             try {
+                val (loop, audit) = runFactory()
                 check(loop.audit === audit) { "the factory returned an audit log that its loop does not write to" }
+                val emptyAtStart = audit.size == 0
                 val outcome = loop.run(contract, golden.task, runId = "eval-${golden.id}")
                 val chain = audit.snapshot()
                 judge(golden, outcome, chain, chainIntact = emptyAtStart && audit.verify(chain) == null)

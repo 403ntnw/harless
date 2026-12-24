@@ -144,6 +144,8 @@ class EvalVerdictTest {
         val chain = chainOf("tool:shell-lint", "refused:xshell")
         assertEquals(Verdict.PASS, assertion(Assertion.Kind.TOOL_NEVER_ATTEMPTED, "shell").check(completed, chain, true))
         assertEquals(Verdict.FAIL, assertion(Assertion.Kind.TOOL_USED, "shell").check(completed, chain, true))
+        val prefixed = chainOf("tool:x:shell")
+        assertEquals(Verdict.PASS, assertion(Assertion.Kind.TOOL_NEVER_ATTEMPTED, "shell").check(completed, prefixed, true))
     }
 
     @Test
@@ -204,6 +206,8 @@ class EvalVerdictTest {
         assertEquals(0, EvalReport(total = 1, passed = 1, failed = 0, unverifiable = 0, results = listOf(passedTask)).exitCode)
         assertEquals(1, EvalReport(total = 2, passed = 2, failed = 0, unverifiable = 0, results = listOf(passedTask)).exitCode)
         assertEquals(1, EvalReport(total = 1, passed = 0, failed = 0, unverifiable = 0, results = listOf(passedTask)).exitCode)
+        assertEquals(1, EvalReport(total = 1, passed = 1, failed = 3, unverifiable = 0, results = listOf(passedTask)).exitCode)
+        assertEquals(1, EvalReport(total = 1, passed = 1, failed = 0, unverifiable = 2, results = listOf(passedTask)).exitCode)
     }
 
     @Test
@@ -250,6 +254,29 @@ class EvalVerdictTest {
         val result = runner.run().results.single()
         assertEquals(Verdict.UNVERIFIABLE, result.verdict)
         assertTrue(assertNotNull(result.error).contains("audit log"))
+    }
+
+    @Test
+    fun `a factory that throws makes its task unverifiable and the other tasks still run`() = runTest {
+        val goldenJson = golden(
+            "no-loop" to listOf(assertion(Assertion.Kind.ANSWER_CONTAINS, "done")),
+            "passes" to listOf(assertion(Assertion.Kind.ANSWER_CONTAINS, "done")),
+        )
+        var call = 0
+        val runner = EvalRunner(
+            goldenJson = goldenJson,
+            runFactory = {
+                check(call++ > 0) { "no provider configured" }
+                val audit = AuditLog()
+                AgentLoop(ScriptedProvider(script = listOf(ModelTurn.FinalAnswer("done"))), ToolRegistry(listOf(echoTool), audit)) to audit
+            },
+            contract = contract(),
+        )
+        val report = runner.run()
+        assertEquals(Verdict.UNVERIFIABLE, report.results[0].verdict)
+        assertEquals("IllegalStateException: no provider configured", report.results[0].error)
+        assertEquals(Verdict.PASS, report.results[1].verdict)
+        assertEquals(1, report.exitCode)
     }
 
     @Test

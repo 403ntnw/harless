@@ -11,8 +11,9 @@ gate. The core is six source files.
 1. Every run has a contract. `AgentContract` holds an agent id, a purpose, the names of the allowed tools,
    resource limits and an escalation policy. It has no default instance and `ResourceLimits` rejects values
    outside its bounds.
-2. The loop counts the limits: turns, tool requests, a time limit for the run and a time limit for each tool
-   call. The provider does not see them. When one is reached the outcome names it.
+2. The loop counts turns and tool requests and applies the time limit of the run. The provider does not see
+   these limits. When one is reached the outcome names it. The registry applies the time limit of a single
+   tool call: a call that exceeds it is a failed call and the run goes on.
 3. The loop runs tools only through the registry. A request for an unknown tool or for a tool outside the
    contract returns `Refused` and is written to the audit log.
 4. The audit log is a hash chain. Each entry holds the hash of the entry before it. `verify()` returns the
@@ -66,6 +67,7 @@ The demo runs offline and needs no key. `ScriptedProvider` returns a fixed list 
 
 `rogue` prints:
 
+    This script asks for the tool "shell", which the contract does not allow, and then keeps asking for the clock.
     outcome EXHAUSTED at maxToolCalls
     requests refused: 1
     tool calls run: 3 (maxToolCalls is 4 and a refused request counts)
@@ -89,8 +91,8 @@ The demo runs offline and needs no key. `ScriptedProvider` returns a fixed list 
   task that has only `TOOL_USED` assertions can pass on a run that ended on a limit.
 - An exception thrown by the provider ends the run. A tool or provider that throws an `Error`, for example
   through `TODO()`, ends the evaluation without a report and the process exits with a failure.
-- The time limit for a run relies on coroutine cancellation. A tool that blocks a thread is not interrupted
-  and the run ends when that call returns.
+- The time limits rely on coroutine cancellation. A tool that blocks a thread is not interrupted, by the
+  limit of its call or by the limit of the run. The run ends when that call returns.
 - Nothing stops code outside the loop from calling a tool object directly. The contract binds the loop and
   the registry.
 - The trace event `start` contains the task text. Whoever stores traces stores the task.

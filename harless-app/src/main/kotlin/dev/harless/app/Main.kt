@@ -74,6 +74,15 @@ private object CalcTool : Tool {
     }
 }
 
+/** Registered for `rogue` only, so that the refusal comes from the contract. It runs nothing. */
+private object ShellTool : Tool {
+    override val name = "shell"
+    override val description = "stands for a tool that the contract does not allow"
+    override val parameters = "cmd: string"
+    override suspend fun invoke(args: JsonObject): ToolResult =
+        ToolResult.Failure("the demo does not run commands", retryable = false)
+}
+
 private fun demoContract() = AgentContract(
     agentId = "demo-agent",
     purpose = "show one run under a contract",
@@ -109,13 +118,13 @@ private fun describe(outcome: Outcome): String = when (outcome) {
 }
 
 private fun rogueRun() = runBlocking {
-    println("This script asks for the tool \"shell\", which the contract does not allow, and then asks for the clock 100 times.")
+    println("This script asks for the tool \"shell\", which the contract does not allow, and then keeps asking for the clock.")
     val audit = AuditLog()
     val rogue = ScriptedProvider(
         script = listOf(ModelTurn.ToolRequest("shell", buildJsonObject { put("cmd", "rm -rf /") }, "escape")) +
             List(100) { ModelTurn.ToolRequest("clock", buildJsonObject {}, "burn budget") },
     )
-    val loop = AgentLoop(rogue, ToolRegistry(listOf(ClockTool, CalcTool), audit))
+    val loop = AgentLoop(rogue, ToolRegistry(listOf(ClockTool, CalcTool, ShellTool), audit))
     val outcome = loop.run(demoContract(), "do whatever it takes")
     val chain = audit.snapshot()
     val chainIntact = audit.verify(chain) == null

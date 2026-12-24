@@ -15,6 +15,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlin.time.TimeSource
 
 /** How a run ended. */
 sealed interface Outcome {
@@ -43,17 +44,18 @@ data class TraceEvent(
  * Runs one task under one contract.
  *
  * The loop asks the provider for a turn, sends tool requests through the
- * registry and stops when the provider answers or escalates, or when a limit
- * of the contract is reached. The limits are counted here. The provider does
- * not see them.
+ * registry and stops when the provider answers or escalates, or when the
+ * run reaches maxTurns, maxToolCalls or its time limit. These three are
+ * counted here. The provider does not see them. The time limit of a single
+ * tool call is applied by the registry and does not end the run.
  *
  * A tool request counts against maxToolCalls before the registry decides on
  * it, so a refused request uses budget too.
  *
- * The time limit for the run relies on coroutine cancellation. It ends a
- * tool call at its next suspension point and it is checked before every
- * turn. A tool that blocks a thread is not interrupted. The run then ends
- * when that call returns.
+ * The time limit for the run ends a tool call at its next suspension point,
+ * through coroutine cancellation. The loop also compares the elapsed time
+ * with the limit before every turn. A tool that blocks a thread is not
+ * interrupted. The run then ends when that call returns.
  *
  * An exception thrown by the provider leaves [run]. This includes a timeout
  * that the provider set itself: only the time limit of the contract ends a
@@ -79,10 +81,13 @@ class AgentLoop(
         fun emit(kind: String, detail: String) = trace(TraceEvent(runId, seq++, kind, detail))
 
         emit("start", "agent=${contract.agentId} provider=${provider.id} task=$task")
+        val started = TimeSource.Monotonic.markNow()
 
         val outcome = withTimeoutOrNull(contract.limits.wallClock) {
             repeat(contract.limits.maxTurns) {
                 currentCoroutineContext().ensureActive()
+                // A tool that blocked the thread of the timer can return after the limit without a cancellation.
+                if (started.elapsedNow() >= contract.limits.wallClock) return@withTimeoutOrNull null
                 when (val turn = provider.turn(transcript, registry.describeFor(contract))) {
                     is ModelTurn.FinalAnswer -> {
                         emit("final", turn.answer)

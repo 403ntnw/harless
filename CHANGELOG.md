@@ -36,6 +36,12 @@
   first entry that does not match. In 0.1.0 it returned the seq stored in that entry.
 - `rogue` prints the verdicts of two assertions for its run. The demo prints `verify=BROKEN` for a chain
   that does not verify, in place of `TAMPERED`.
+- The demo application prints other text. The answer of `run` is `The sum is 42.`. `rogue` prints
+  `outcome EXHAUSTED at maxToolCalls`, `requests refused`, `tool calls run` and the state of the chain. In
+  0.1.0 it printed `outcome: Exhausted(...)`, `refusals recorded` and `tool calls executed`. The line above
+  the usage text changed too.
+- `rogue` registers a tool named `shell` that its contract does not allow, so the refusal comes from the
+  contract. In 0.1.0 the registry did not know the tool.
 - The comments and the README state what the code does and list what it does not do.
 
 ### Fixed
@@ -50,6 +56,13 @@
 - The loop reported every timeout as the time limit of the run, so a timeout that the provider set itself
   ended the run as `Exhausted("wallClock")`. It now leaves the loop as an exception and the evaluation
   runner reports the task as `UNVERIFIABLE`.
+- A timeout that a tool set itself was logged as the timeout of the call, with a duration that had not
+  passed. It is now logged as a `TimeoutCancellationException` thrown by the tool.
+- The time limit of the run was not applied when a tool blocked the thread that runs the timer. The loop now
+  also compares the elapsed time with the limit before every turn.
+- An exception thrown by the factory of the evaluation runner ended the evaluation. Its task is now
+  `UNVERIFIABLE` and the next task runs.
+- `EvalReport.exitCode` is 1 when `failed` or `unverifiable` is above 0, whatever the results say.
 - `AuditLog.size` is read under the same lock as `append`.
 
 ### Added
@@ -60,8 +73,10 @@
 - Tests for the time limit inside a tool call and for a tool timeout.
 - Tests for a tool that throws an exception, an `Error` or a `CancellationException`.
 - A test for the JSON form of a task result.
-- Runner tests for a log damaged during the run, for a factory with the wrong log and for a provider that
-  throws a timeout or a cancellation.
+- Runner tests for a log damaged during the run, for a factory that throws or returns the wrong log and for
+  a provider that throws a timeout or a cancellation.
+- Tests for a tool that blocks its thread past the time limit of the run and for a tool with its own
+  timeout.
 
 ## 0.1.0
 
