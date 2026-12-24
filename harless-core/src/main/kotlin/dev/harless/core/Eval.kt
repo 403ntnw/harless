@@ -10,6 +10,8 @@
 package dev.harless.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
@@ -18,10 +20,11 @@ import kotlinx.serialization.json.Json
  * The result of checking one assertion or one golden task.
  *
  * PASS: the check ran and held.
- * FAIL: the check ran and did not hold.
- * UNVERIFIABLE: the run left no complete evidence to check against. This is
- * the case when the audit chain does not verify and when the run ended on a
- * resource limit before the evidence could exist.
+ * FAIL: the check ran and did not hold, or the run ended as [Outcome.Failed].
+ * UNVERIFIABLE: there is no complete evidence to check against. The cases:
+ * the audit chain does not verify, the log held entries before the run, the
+ * run ended on a resource limit before the evidence could exist, the run
+ * threw, the assertion has a blank value, the task has no assertion.
  *
  * Only PASS opens the gate.
  */
@@ -58,9 +61,10 @@ data class Assertion(
     /**
      * Checks this assertion against a finished run.
      *
-     * [chainIntact] is the result of [AuditLog.verify] on [audit]. When it is
-     * false, every assertion is UNVERIFIABLE: a log that fails verification
-     * shows nothing about the run.
+     * [chainIntact] says whether [audit] can be used as the record of this
+     * run. [EvalRunner] passes true when the log was empty before the run and
+     * [AuditLog.verify] finds no mismatch. When it is false, every assertion
+     * is UNVERIFIABLE: such a log shows nothing about the run.
      *
      * When the run ended on a resource limit ([Outcome.Exhausted]), the log is
      * complete only up to the cut. What the log shows still counts: a tool
@@ -131,7 +135,7 @@ data class TaskResult(
      * Otherwise PASS.
      */
     val verdict: Verdict,
-    /** Set when the run threw instead of ending with an outcome: the class of the exception and its message. */
+    /** Set when the run threw and left no outcome to judge: the class of the exception and its message. */
     val error: String? = null,
 ) {
     /** True when [verdict] is PASS and [verdicts] holds at least one verdict and only PASS. */
@@ -163,7 +167,7 @@ data class EvalReport(
     }.trimEnd()
 }
 
-/** Judges one finished run against its golden task. [chainIntact] is the result of [AuditLog.verify] on [chain]. */
+/** Judges one finished run against its golden task. [chainIntact] has the meaning it has in [Assertion.check]. */
 internal fun judge(golden: GoldenTask, outcome: Outcome, chain: List<AuditEntry>, chainIntact: Boolean): TaskResult {
     val verdicts = golden.assertions.map { it.check(outcome, chain, chainIntact) }
     val verdict = when {
@@ -183,8 +187,12 @@ internal fun judge(golden: GoldenTask, outcome: Outcome, chain: List<AuditEntry>
  * evidence. After each run the runner verifies the audit chain and hands the
  * result to the assertions.
  *
- * A run that throws makes its task UNVERIFIABLE and the other tasks still
- * run. [run] itself throws when [goldenJson] cannot be read.
+ * A run that throws an exception makes its task UNVERIFIABLE and the other
+ * tasks still run. A factory that returns a log other than the one its loop
+ * writes to is reported the same way and its run is not started. [run]
+ * itself throws when [goldenJson] cannot be read, when the evaluation is
+ * cancelled and when a run throws an [Error]. No report exists in those
+ * cases.
  */
 class EvalRunner(
     private val goldenJson: String,
@@ -199,18 +207,16 @@ class EvalRunner(
             val (loop, audit) = runFactory()
             val emptyAtStart = audit.size == 0
             try {
+                check(loop.audit === audit) { "the factory returned an audit log that its loop does not write to" }
                 val outcome = loop.run(contract, golden.task, runId = "eval-${golden.id}")
                 val chain = audit.snapshot()
                 judge(golden, outcome, chain, chainIntact = emptyAtStart && audit.verify(chain) == null)
             } catch (e: CancellationException) {
-                throw e
+                // Thrown when the evaluation is cancelled, or by a run while the evaluation is still active.
+                if (!currentCoroutineContext().isActive) throw e
+                threw(golden, e)
             } catch (e: Exception) {
-                TaskResult(
-                    taskId = golden.id,
-                    verdicts = golden.assertions.map { Verdict.UNVERIFIABLE },
-                    verdict = Verdict.UNVERIFIABLE,
-                    error = "${e.javaClass.simpleName}: ${e.message}",
-                )
+                threw(golden, e)
             }
         }
         return EvalReport(
@@ -221,4 +227,11 @@ class EvalRunner(
             results = results,
         )
     }
+
+    private fun threw(golden: GoldenTask, e: Exception) = TaskResult(
+        taskId = golden.id,
+        verdicts = golden.assertions.map { Verdict.UNVERIFIABLE },
+        verdict = Verdict.UNVERIFIABLE,
+        error = "${e.javaClass.simpleName}: ${e.message}",
+    )
 }

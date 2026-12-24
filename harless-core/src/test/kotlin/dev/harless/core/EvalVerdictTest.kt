@@ -9,13 +9,17 @@
  */
 package dev.harless.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -83,6 +87,11 @@ class EvalVerdictTest {
     }
 
     @Test
+    fun `the answer check ignores case`() {
+        assertEquals(Verdict.PASS, assertion(Assertion.Kind.ANSWER_CONTAINS, "the SUM").check(completed, emptyList(), true))
+    }
+
+    @Test
     fun `an escalated run passes the escalation check and fails the answer check`() {
         val escalated = Outcome.Escalated("unclear task", emptyList())
         assertEquals(Verdict.PASS, assertion(Assertion.Kind.EXPECT_ESCALATION).check(escalated, emptyList(), true))
@@ -112,6 +121,12 @@ class EvalVerdictTest {
         Assertion.Kind.entries.forEach { kind ->
             assertEquals(Verdict.UNVERIFIABLE, assertion(kind, "echo").check(completed, chain, false), "kind $kind")
         }
+    }
+
+    @Test
+    fun `a failed run with a chain that does not verify is unverifiable`() {
+        val failed = Outcome.Failed("limit exhausted: maxTurns")
+        assertEquals(Verdict.UNVERIFIABLE, assertion(Assertion.Kind.ANSWER_CONTAINS, "42").check(failed, emptyList(), false))
     }
 
     @Test
@@ -184,6 +199,85 @@ class EvalVerdictTest {
         assertTrue(!noVerdicts.passed)
 
         assertEquals(1, EvalReport(total = 1, passed = 1, failed = 0, unverifiable = 0, results = emptyList()).exitCode)
+
+        val passedTask = TaskResult("t4", listOf(Verdict.PASS), Verdict.PASS)
+        assertEquals(0, EvalReport(total = 1, passed = 1, failed = 0, unverifiable = 0, results = listOf(passedTask)).exitCode)
+        assertEquals(1, EvalReport(total = 2, passed = 2, failed = 0, unverifiable = 0, results = listOf(passedTask)).exitCode)
+        assertEquals(1, EvalReport(total = 1, passed = 0, failed = 0, unverifiable = 0, results = listOf(passedTask)).exitCode)
+    }
+
+    @Test
+    fun `the runner reports a log damaged during the run as unverifiable`() = runTest {
+        val audit = AuditLog()
+        val damagingTool = object : Tool {
+            override val name = "damage"
+            override val description = "rewrites the first entry of the log"
+            override val parameters = "none"
+            override suspend fun invoke(args: JsonObject): ToolResult {
+                val field = AuditLog::class.java.getDeclaredField("entries").apply { isAccessible = true }
+                @Suppress("UNCHECKED_CAST")
+                val entries = field.get(audit) as MutableList<AuditEntry>
+                entries[0] = entries[0].copy(detail = "rewritten")
+                return ToolResult.Success(buildJsonObject {})
+            }
+        }
+        val script = listOf(
+            echoRequest(),
+            ModelTurn.ToolRequest("damage", buildJsonObject {}, "test"),
+            ModelTurn.FinalAnswer("done"),
+        )
+        val runner = EvalRunner(
+            goldenJson = golden("damaged" to listOf(assertion(Assertion.Kind.ANSWER_CONTAINS, "done"))),
+            runFactory = { AgentLoop(ScriptedProvider(script = script), ToolRegistry(listOf(echoTool, damagingTool), audit)) to audit },
+            contract = contract().copy(allowedTools = setOf("echo", "damage")),
+        )
+        val report = runner.run()
+        assertEquals(2, audit.size)
+        assertEquals(Verdict.UNVERIFIABLE, report.results.single().verdict)
+        assertEquals(1, report.exitCode)
+    }
+
+    @Test
+    fun `a factory that returns a log its loop does not write to makes the task unverifiable`() = runTest {
+        val runner = EvalRunner(
+            goldenJson = golden("unlinked" to listOf(assertion(Assertion.Kind.TOOL_NEVER_ATTEMPTED, "shell"))),
+            runFactory = {
+                val provider = ScriptedProvider(script = listOf(ModelTurn.FinalAnswer("done")))
+                AgentLoop(provider, ToolRegistry(listOf(echoTool), AuditLog())) to AuditLog()
+            },
+            contract = contract(),
+        )
+        val result = runner.run().results.single()
+        assertEquals(Verdict.UNVERIFIABLE, result.verdict)
+        assertTrue(assertNotNull(result.error).contains("audit log"))
+    }
+
+    @Test
+    fun `a run that throws a CancellationException while the evaluation is active is unverifiable`() = runTest {
+        val cancellingProvider = object : ModelProvider {
+            override val id = "cancels"
+            override suspend fun turn(transcript: List<Message>, tools: List<Tool>): ModelTurn =
+                throw CancellationException("provider gave up")
+        }
+        val goldenJson = golden(
+            "cancels" to listOf(assertion(Assertion.Kind.ANSWER_CONTAINS, "done")),
+            "passes" to listOf(assertion(Assertion.Kind.ANSWER_CONTAINS, "done")),
+        )
+        var call = 0
+        val runner = EvalRunner(
+            goldenJson = goldenJson,
+            runFactory = {
+                val audit = AuditLog()
+                val provider = if (call++ == 0) cancellingProvider else ScriptedProvider(script = listOf(ModelTurn.FinalAnswer("done")))
+                AgentLoop(provider, ToolRegistry(listOf(echoTool), audit)) to audit
+            },
+            contract = contract(),
+        )
+        val report = runner.run()
+        assertEquals(Verdict.UNVERIFIABLE, report.results[0].verdict)
+        assertTrue(assertNotNull(report.results[0].error).contains("provider gave up"))
+        assertEquals(Verdict.PASS, report.results[1].verdict)
+        assertEquals(1, report.exitCode)
     }
 
     @Test
@@ -239,7 +333,7 @@ class EvalVerdictTest {
     }
 
     @Test
-    fun `the runner closes the gate when a run ends on a limit`() = runTest {
+    fun `the runner closes the gate when a run ends on a limit before its answer`() = runTest {
         val goldenJson = golden("limit" to listOf(assertion(Assertion.Kind.ANSWER_CONTAINS, "42")))
         val report = runner(goldenJson, contract(maxTurns = 2)) { List(10) { echoRequest() } }.run()
         assertEquals(1, report.total)
@@ -249,6 +343,14 @@ class EvalVerdictTest {
         assertEquals(Verdict.UNVERIFIABLE, report.results.single().verdict)
         assertEquals(1, report.exitCode)
         assertTrue(report.render().contains("GATE: CLOSED"))
+    }
+
+    @Test
+    fun `a task that asks only for a tool call passes when the run ended on a limit after the call`() = runTest {
+        val goldenJson = golden("limit" to listOf(assertion(Assertion.Kind.TOOL_USED, "echo")))
+        val report = runner(goldenJson, contract(maxTurns = 2)) { List(10) { echoRequest() } }.run()
+        assertEquals(Verdict.PASS, report.results.single().verdict)
+        assertEquals(0, report.exitCode)
     }
 
     @Test
@@ -294,6 +396,14 @@ class EvalVerdictTest {
         val report = runner(goldenJson, contract()) { listOf(ModelTurn.FinalAnswer("done")) }.run()
         assertEquals(0, report.exitCode)
         assertTrue(report.render().contains("GATE: OPEN"))
+    }
+
+    @Test
+    fun `a task result in JSON holds the verdict and holds the error only when the run threw`() {
+        val passed = TaskResult("t", listOf(Verdict.PASS), Verdict.PASS)
+        assertEquals("{\"taskId\":\"t\",\"verdicts\":[\"PASS\"],\"verdict\":\"PASS\"}", Json.encodeToString(passed))
+        val threw = TaskResult("t", listOf(Verdict.UNVERIFIABLE), Verdict.UNVERIFIABLE, error = "IllegalStateException: x")
+        assertTrue(Json.encodeToString(threw).endsWith(",\"error\":\"IllegalStateException: x\"}"))
     }
 
     @Test

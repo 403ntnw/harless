@@ -85,7 +85,10 @@ The demo runs offline and needs no key. `ScriptedProvider` returns a fixed list 
 - An audit entry holds the tool name and "ok", "cancelled", a failure reason or a refusal reason. It does
   not hold the arguments or the output. It is written when the call ends, so a process that dies inside a
   tool call leaves no entry for that call.
-- `TOOL_USED` passes on a call that failed, timed out, was cancelled or was refused for its arguments.
+- `TOOL_USED` passes on a call that failed, timed out, was cancelled or was refused for its arguments. A
+  task that has only `TOOL_USED` assertions can pass on a run that ended on a limit.
+- An exception thrown by the provider ends the run. A tool or provider that throws an `Error`, for example
+  through `TODO()`, ends the evaluation without a report and the process exits with a failure.
 - The time limit for a run relies on coroutine cancellation. A tool that blocks a thread is not interrupted
   and the run ends when that call returns.
 - Nothing stops code outside the loop from calling a tool object directly. The contract binds the loop and

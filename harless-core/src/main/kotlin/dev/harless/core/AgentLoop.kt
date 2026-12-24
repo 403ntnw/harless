@@ -9,10 +9,9 @@
  */
 package dev.harless.core
 
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -55,6 +54,10 @@ data class TraceEvent(
  * tool call at its next suspension point and it is checked before every
  * turn. A tool that blocks a thread is not interrupted. The run then ends
  * when that call returns.
+ *
+ * An exception thrown by the provider leaves [run]. This includes a timeout
+ * that the provider set itself: only the time limit of the contract ends a
+ * run as "wallClock".
  */
 class AgentLoop(
     private val provider: ModelProvider,
@@ -62,6 +65,9 @@ class AgentLoop(
     private val trace: (TraceEvent) -> Unit = {},
 ) {
     private val json = Json { prettyPrint = false }
+
+    /** The log that the registry of this loop writes to. */
+    internal val audit: AuditLog get() = registry.audit
 
     suspend fun run(contract: AgentContract, task: String, runId: String = "run-${System.nanoTime()}"): Outcome {
         val transcript = mutableListOf(
@@ -74,42 +80,40 @@ class AgentLoop(
 
         emit("start", "agent=${contract.agentId} provider=${provider.id} task=$task")
 
-        return try {
-            withTimeout(contract.limits.wallClock) {
-                repeat(contract.limits.maxTurns) {
-                    currentCoroutineContext().ensureActive()
-                    when (val turn = provider.turn(transcript, registry.describeFor(contract))) {
-                        is ModelTurn.FinalAnswer -> {
-                            emit("final", turn.answer)
-                            return@withTimeout Outcome.Completed(turn.answer)
-                        }
+        val outcome = withTimeoutOrNull(contract.limits.wallClock) {
+            repeat(contract.limits.maxTurns) {
+                currentCoroutineContext().ensureActive()
+                when (val turn = provider.turn(transcript, registry.describeFor(contract))) {
+                    is ModelTurn.FinalAnswer -> {
+                        emit("final", turn.answer)
+                        return@withTimeoutOrNull Outcome.Completed(turn.answer)
+                    }
 
-                        is ModelTurn.Escalate -> {
-                            emit("escalate", turn.reason)
-                            return@withTimeout escalate(contract, turn.reason, transcript)
-                        }
+                    is ModelTurn.Escalate -> {
+                        emit("escalate", turn.reason)
+                        return@withTimeoutOrNull escalate(contract, turn.reason, transcript)
+                    }
 
-                        is ModelTurn.ToolRequest -> {
-                            if (toolCalls >= contract.limits.maxToolCalls) {
-                                emit("limit", "maxToolCalls=${contract.limits.maxToolCalls}")
-                                return@withTimeout exhausted(contract, "maxToolCalls", transcript)
-                            }
-                            toolCalls++
-                            emit("tool_request", "${turn.toolName} rationale=${turn.rationale}")
-                            val result = registry.invoke(contract, turn.toolName, turn.args)
-                            emit("tool_result", describe(result))
-                            transcript += Message(Message.Role.ASSISTANT, "tool:${turn.toolName}(${turn.args})")
-                            transcript += Message(Message.Role.TOOL, describe(result))
+                    is ModelTurn.ToolRequest -> {
+                        if (toolCalls >= contract.limits.maxToolCalls) {
+                            emit("limit", "maxToolCalls=${contract.limits.maxToolCalls}")
+                            return@withTimeoutOrNull exhausted(contract, "maxToolCalls", transcript)
                         }
+                        toolCalls++
+                        emit("tool_request", "${turn.toolName} rationale=${turn.rationale}")
+                        val result = registry.invoke(contract, turn.toolName, turn.args)
+                        emit("tool_result", describe(result))
+                        transcript += Message(Message.Role.ASSISTANT, "tool:${turn.toolName}(${turn.args})")
+                        transcript += Message(Message.Role.TOOL, describe(result))
                     }
                 }
-                emit("limit", "maxTurns=${contract.limits.maxTurns}")
-                exhausted(contract, "maxTurns", transcript)
             }
-        } catch (e: TimeoutCancellationException) {
-            emit("limit", "wallClock=${contract.limits.wallClock}")
-            exhausted(contract, "wallClock", transcript)
+            emit("limit", "maxTurns=${contract.limits.maxTurns}")
+            exhausted(contract, "maxTurns", transcript)
         }
+        if (outcome != null) return outcome
+        emit("limit", "wallClock=${contract.limits.wallClock}")
+        return exhausted(contract, "wallClock", transcript)
     }
 
     private fun escalate(contract: AgentContract, reason: String, transcript: List<Message>): Outcome =

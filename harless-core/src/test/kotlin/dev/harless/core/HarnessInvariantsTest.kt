@@ -9,8 +9,11 @@
  */
 package dev.harless.core
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -122,6 +125,20 @@ class HarnessInvariantsTest {
     }
 
     @Test
+    fun `a timeout that the provider set itself is not reported as the time limit of the run`() = runTest {
+        val provider = object : ModelProvider {
+            override val id = "times-out"
+            override suspend fun turn(transcript: List<Message>, tools: List<Tool>): ModelTurn =
+                withTimeout(100.milliseconds) {
+                    delay(1.seconds)
+                    ModelTurn.FinalAnswer("late")
+                }
+        }
+        val loop = AgentLoop(provider, ToolRegistry(listOf(echoTool), AuditLog()))
+        assertFailsWith<TimeoutCancellationException> { loop.run(contract(), "wait for the provider") }
+    }
+
+    @Test
     fun `a tool call that exceeds its own timeout is a failure and the run goes on`() = runTest {
         val slowTool = object : Tool {
             override val name = "slow"
@@ -160,6 +177,51 @@ class HarnessInvariantsTest {
         val entry = audit.snapshot().single()
         assertEquals("tool:broken", entry.action)
         assertEquals("failure: threw IllegalStateException: disk full", entry.detail)
+    }
+
+    @Test
+    fun `a tool that throws a CancellationException while the run is active is a failed call`() = runTest {
+        val waitingTool = object : Tool {
+            override val name = "waiting"
+            override val description = "waits on a cancelled job"
+            override val parameters = "none"
+            override suspend fun invoke(args: JsonObject): ToolResult {
+                val job = CompletableDeferred<Int>()
+                job.cancel()
+                job.await()
+                return ToolResult.Success(buildJsonObject {})
+            }
+        }
+        val audit = AuditLog()
+        val provider = ScriptedProvider(
+            script = listOf(ModelTurn.ToolRequest("waiting", buildJsonObject {}, "try"), ModelTurn.FinalAnswer("done")),
+        )
+        val loop = AgentLoop(provider, ToolRegistry(listOf(waitingTool), audit))
+        val c = AgentContract("agent", "call a tool that waits on a cancelled job", setOf("waiting"), limits())
+        assertIs<Outcome.Completed>(loop.run(c, "try the waiting tool"))
+        val entry = audit.snapshot().single()
+        assertEquals("tool:waiting", entry.action)
+        assertTrue(entry.detail.startsWith("failure: threw "), entry.detail)
+    }
+
+    @Test
+    fun `a tool that throws an Error is logged and the error ends the run`() = runTest {
+        val unfinishedTool = object : Tool {
+            override val name = "unfinished"
+            override val description = "is not written yet"
+            override val parameters = "none"
+            override suspend fun invoke(args: JsonObject): ToolResult = TODO("not yet")
+        }
+        val audit = AuditLog()
+        val provider = ScriptedProvider(
+            script = listOf(ModelTurn.ToolRequest("unfinished", buildJsonObject {}, "try"), ModelTurn.FinalAnswer("done")),
+        )
+        val loop = AgentLoop(provider, ToolRegistry(listOf(unfinishedTool), audit))
+        val c = AgentContract("agent", "call an unfinished tool", setOf("unfinished"), limits())
+        assertFailsWith<NotImplementedError> { loop.run(c, "try the unfinished tool") }
+        val entry = audit.snapshot().single()
+        assertEquals("tool:unfinished", entry.action)
+        assertTrue(entry.detail.startsWith("failure: threw NotImplementedError"), entry.detail)
     }
 
     @Test

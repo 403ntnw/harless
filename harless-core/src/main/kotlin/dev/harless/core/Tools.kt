@@ -53,15 +53,17 @@ interface Tool {
  * with the action "tool:<name>" when the call ends. The detail of that entry
  * is "ok", "failure: <reason>", "refused: <reason>" or "cancelled".
  *
- * A tool that throws is a failed call. Its exception does not leave the
- * registry, with one exception: when the run is cancelled during the call,
- * for example by its own time limit, the call is logged as "cancelled" and
- * the cancellation goes on to the loop.
+ * A tool that throws an exception is a failed call and the exception stays
+ * in the registry. Two cases leave it. When the run is cancelled during the
+ * call, for example by its own time limit, the call is logged as "cancelled"
+ * and the cancellation goes on to the loop. When a tool throws an [Error],
+ * for example the NotImplementedError of TODO(), the call is logged as a
+ * failure and the error is thrown on, which ends the run.
  *
  * The entry does not hold the arguments or the output of the call. A process
  * that dies during a call leaves no entry for it.
  */
-class ToolRegistry(tools: List<Tool>, private val audit: AuditLog) {
+class ToolRegistry(tools: List<Tool>, internal val audit: AuditLog) {
 
     private val byName: Map<String, Tool> = tools.associateBy { it.name }
 
@@ -88,12 +90,23 @@ class ToolRegistry(tools: List<Tool>, private val audit: AuditLog) {
             }
             ToolResult.Failure("timed out after ${contract.limits.toolTimeout}", retryable = true)
         } catch (e: CancellationException) {
-            audit.append(actor = contract.agentId, action = "tool:$toolName", detail = "cancelled")
-            throw e
+            // Raised when the run is cancelled, or by the tool itself, for example when it waits on a cancelled job.
+            if (!currentCoroutineContext().isActive) {
+                audit.append(actor = contract.agentId, action = "tool:$toolName", detail = "cancelled")
+                throw e
+            }
+            ToolResult.Failure("threw ${e.javaClass.simpleName}: ${e.message}", retryable = false)
         } catch (e: IllegalArgumentException) {
             ToolResult.Refused("invalid arguments: ${e.message}")
         } catch (e: Exception) {
             ToolResult.Failure("threw ${e.javaClass.simpleName}: ${e.message}", retryable = false)
+        } catch (e: Error) {
+            audit.append(
+                actor = contract.agentId,
+                action = "tool:$toolName",
+                detail = "failure: threw ${e.javaClass.simpleName}: ${e.message}",
+            )
+            throw e
         }
         audit.append(
             actor = contract.agentId,

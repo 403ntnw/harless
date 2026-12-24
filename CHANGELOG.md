@@ -10,7 +10,13 @@
     assertion looks for.
   - A run that ended as `Failed` fails every assertion.
 - `Assertion.check` takes a third argument, `chainIntact`. Callers of 0.1.0 have to pass it.
-- `TaskResult` has a `verdict`. `passed` is derived from it and is no longer a constructor argument.
+- `TaskResult` has a `verdict`. `passed` is derived from it and is no longer a constructor argument. In JSON
+  a result holds `verdict` and, when the run threw, `error`. It no longer holds `passed`. A report written
+  by 0.1.0 cannot be read by 0.2.0.
+- `EvalReport.render` prints `N/M tasks passed` and one line per task that did not pass, starting with
+  `FAIL` or `UNVERIFIABLE`. In 0.1.0 it printed `N/M passed` and `NOT PASSED`.
+- `ScriptedProvider` escalates with the reason `script exhausted before a final answer`. In 0.1.0 the reason
+  went on with `: the run was under-specified`.
 - A task without assertions is `UNVERIFIABLE`. In 0.1.0 it passed.
 - An empty golden set closes the gate. In 0.1.0 it opened it.
 - `EvalReport` counts tasks in all four fields. In 0.1.0 `failed` and `unverifiable` counted assertions.
@@ -21,7 +27,8 @@
 - `EvalReport.exitCode` and `TaskResult.passed` are computed from the verdicts, so a report built by hand
   with counts that disagree does not open the gate.
 - The evaluation runner reports a run that throws as `UNVERIFIABLE` with the error in `TaskResult.error` and
-  goes on with the next task. A log that held entries before the run makes the task `UNVERIFIABLE`.
+  goes on with the next task. A log that held entries before the run makes the task `UNVERIFIABLE`. So does
+  a factory that returns a log other than the one its loop writes to.
 - The audit hash covers each field as its length in UTF-16 code units, a colon and the code units, two bytes
   each with the high byte first. In 0.1.0 the fields were joined with `|`, so a `|` inside a field could
   move a field boundary. A log exported by 0.1.0 does not verify with 0.2.0.
@@ -36,16 +43,25 @@
 - When the time limit of a run expired inside a tool call, the registry reported a tool timeout and the loop
   went on calling tools until another limit stopped it. The call is now logged as `cancelled`, the run ends
   with `Exhausted("wallClock")` and the loop checks the limit before every turn.
-- A tool that threw anything other than `IllegalArgumentException` ended the run with that exception and
-  left no audit entry. It is now a failed call with an entry.
+- A tool that threw an exception other than `IllegalArgumentException` ended the run with it and left no
+  audit entry. It is now a failed call with an entry. This covers a `CancellationException` that the tool
+  throws while the run is still active. An `Error`, for example the `NotImplementedError` of `TODO()`, still
+  ends the run. The call is logged before the error is thrown on.
+- The loop reported every timeout as the time limit of the run, so a timeout that the provider set itself
+  ended the run as `Exhausted("wallClock")`. It now leaves the loop as an exception and the evaluation
+  runner reports the task as `UNVERIFIABLE`.
 - `AuditLog.size` is read under the same lock as `append`.
 
 ### Added
 
 - `EvalVerdictTest` for the verdict rules.
-- Tests for field boundaries in the hash, for reordered, inserted and removed entries, and two that record
+- Tests for field boundaries in the hash and for reordered, inserted and removed entries. Two more record
   what the chain does not detect: a removed tail and an entry added at the end.
-- Tests for the time limit inside a tool call, for a tool timeout and for a tool that throws.
+- Tests for the time limit inside a tool call and for a tool timeout.
+- Tests for a tool that throws an exception, an `Error` or a `CancellationException`.
+- A test for the JSON form of a task result.
+- Runner tests for a log damaged during the run, for a factory with the wrong log and for a provider that
+  throws a timeout or a cancellation.
 
 ## 0.1.0
 
